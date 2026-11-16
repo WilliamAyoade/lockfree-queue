@@ -7,6 +7,67 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#ifndef MUTANT
+#define MUTANT 0 /* seeded bugs for verify/mutation_matrix.py; 0 = the real queue */
+#endif
+
+/* QUEUE_POISON (debug builds only): instead of freeing a node, overwrite it with 0xA5 bytes and keep it in a
+ * quarantine ring of recently freed nodes. A thread that reads freed memory then sees the value
+ * 0xA5A5A5A5A5A5A5A5, which was never enqueued (a FRESH violation for the checker), or follows the poisoned
+ * next pointer and crashes. A poor man's AddressSanitizer for a toolchain whose ASan does not start. */
+#if defined(QUEUE_POISON) || defined(QUEUE_RECYCLE)
+#include <string.h>
+#endif
+#ifdef QUEUE_POISON
+#define HP_NODE_BYTES 16
+#define HP_QUARANTINE 8192
+static pthread_mutex_t hp_q_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *hp_q_ring[HP_QUARANTINE];
+static size_t hp_q_pos;
+static inline void hp_free_node(void *p) {
+    memset(p, 0xA5, HP_NODE_BYTES);
+    pthread_mutex_lock(&hp_q_lock);
+    void *old = hp_q_ring[hp_q_pos];
+    hp_q_ring[hp_q_pos] = p;
+    hp_q_pos = (hp_q_pos + 1) % HP_QUARANTINE;
+    pthread_mutex_unlock(&hp_q_lock);
+    free(old);
+}
+#elif defined(QUEUE_RECYCLE)
+/* QUEUE_RECYCLE (debug builds only): the opposite instrument. Freed nodes go on a LIFO free list and the
+ * next enqueue gets the most recently freed address back, so a node freed too early returns at the same
+ * address as soon as possible. That is what makes premature reclamation dangerous in this algorithm (the
+ * ABA problem): a stale pointer compares equal to a live one. */
+static pthread_mutex_t hp_r_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *hp_r_stack[1 << 16];
+static size_t hp_r_top;
+static inline void hp_free_node(void *p) {
+    pthread_mutex_lock(&hp_r_lock);
+    if (hp_r_top < (1u << 16)) {
+        hp_r_stack[hp_r_top++] = p;
+        p = NULL;
+    }
+    pthread_mutex_unlock(&hp_r_lock);
+    free(p);
+}
+static inline void *hp_alloc_node(size_t bytes) {
+    void *p = NULL;
+    pthread_mutex_lock(&hp_r_lock);
+    if (hp_r_top > 0) p = hp_r_stack[--hp_r_top];
+    pthread_mutex_unlock(&hp_r_lock);
+    if (p) {
+        memset(p, 0, bytes);
+        return p;
+    }
+    return calloc(1, bytes);
+}
+#else
+#define hp_free_node(p) free(p)
+#endif
+#ifndef QUEUE_RECYCLE
+#define hp_alloc_node(bytes) calloc(1, (bytes))
+#endif
+
 #define HP_MAX_THREADS 64
 #define HP_SLOTS 3
 
@@ -79,7 +140,7 @@ static inline void hp_scan(hp_manager_t *mgr) {
             cur->next = kept;
             kept = cur;
         } else {
-            free(cur->data);
+            hp_free_node(cur->data);
             free(cur);
         }
         cur = next;
@@ -90,6 +151,11 @@ static inline void hp_scan(hp_manager_t *mgr) {
 }
 
 static inline void hp_retire(hp_manager_t *mgr, void *ptr) {
+#if MUTANT == 2 /* free at once, ignoring hazards */
+    hp_free_node(ptr);
+    (void)mgr;
+    return;
+#endif
     hp_node_t *node = malloc(sizeof(hp_node_t));
     if (!node) {
         abort();
@@ -116,7 +182,7 @@ static inline void hp_destroy(hp_manager_t *mgr) {
     hp_node_t *cur = mgr->retire_list;
     while (cur) {
         hp_node_t *next = cur->next;
-        free(cur->data);
+        hp_free_node(cur->data);
         free(cur);
         cur = next;
     }

@@ -24,6 +24,31 @@ struct queue {
     hp_manager_t *hp;
 };
 
+#if MUTANT == 8
+/* One exchange slot. An enqueuer whose CAS failed parks its value here briefly; a dequeuer whose CAS
+ * failed may take it. No value is lost or duplicated (every hand-off is a CAS), so a checksum cannot see
+ * anything wrong; but the dequeuer receives the NEWEST value while older ones wait in the list. */
+static _Atomic uint64_t elim_slot = 0; /* 0 = empty; a parked value is stored as value ^ ELIM_TAG */
+#define ELIM_TAG 0x8000000000000000ULL   /* so that a real value of 0 is not mistaken for "empty" */
+
+static bool elim_offer(uint64_t value) {
+    uint64_t empty = 0, mine = value ^ ELIM_TAG;
+    if (!atomic_compare_exchange_strong(&elim_slot, &empty, mine)) return false;
+    for (int i = 0; i < 128; i++) {
+        if (atomic_load_explicit(&elim_slot, memory_order_acquire) != mine) return true; /* taken */
+    }
+    return !atomic_compare_exchange_strong(&elim_slot, &mine, 0); /* withdraw; fails if taken */
+}
+
+static bool elim_take(uint64_t *value) {
+    uint64_t v = atomic_load_explicit(&elim_slot, memory_order_acquire);
+    if (v == 0) return false;
+    if (!atomic_compare_exchange_strong(&elim_slot, &v, 0)) return false;
+    *value = v ^ ELIM_TAG;
+    return true;
+}
+#endif
+
 static _Thread_local hp_record_t *tls_hp_record = NULL;
 static _Thread_local hp_manager_t *tls_hp_manager = NULL;
 
@@ -53,6 +78,9 @@ static ms_node_t *hp_protect(hp_manager_t *mgr, _Atomic(ms_node_t *) *src, int s
     for (;;) {
         ptr = atomic_load_explicit(src, memory_order_acquire);
         hp_set(rec, slot, ptr);
+#if MUTANT == 1 /* publish the hazard but never re-validate it */
+        return ptr;
+#endif
         prev = atomic_load_explicit(src, memory_order_acquire);
         if (prev == ptr) {
             return ptr;
@@ -102,7 +130,7 @@ static void lockfree_queue_destroy(queue_t *q) {
 }
 
 static void lockfree_queue_enqueue(queue_t *q, uint64_t value) {
-    ms_node_t *node = calloc(1, sizeof(ms_node_t));
+    ms_node_t *node = hp_alloc_node(sizeof(ms_node_t));
     if (!node) {
         abort();
     }
@@ -118,13 +146,32 @@ static void lockfree_queue_enqueue(queue_t *q, uint64_t value) {
 
         if (tail == atomic_load_explicit(&q->tail, memory_order_acquire)) {
             if (next == NULL) {
+#if MUTANT == 5 /* link with a plain store instead of a CAS */
+                atomic_store_explicit(&tail->next, node, memory_order_release);
+                atomic_compare_exchange_strong_explicit(
+                    &q->tail, &tail, node, memory_order_release, memory_order_relaxed);
+                hp_clear(rec, HP_TAIL);
+                return;
+#endif
+#if MUTANT == 6 /* publish the node with relaxed ordering */
+                if (atomic_compare_exchange_weak_explicit(
+                        &tail->next, &next, node, memory_order_relaxed, memory_order_relaxed)) {
+#else
                 if (atomic_compare_exchange_weak_explicit(
                         &tail->next, &next, node, memory_order_release, memory_order_relaxed)) {
+#endif
                     atomic_compare_exchange_strong_explicit(
                         &q->tail, &tail, node, memory_order_release, memory_order_relaxed);
                     hp_clear(rec, HP_TAIL);
                     return;
                 }
+#if MUTANT == 8 /* elimination backoff: correct for a stack, applied to a queue */
+                if (elim_offer(value)) {
+                    free(node);
+                    hp_clear(rec, HP_TAIL);
+                    return;
+                }
+#endif
                 backoff_pause(&attempt);
             } else {
                 atomic_compare_exchange_strong_explicit(
@@ -146,26 +193,47 @@ static bool lockfree_queue_dequeue(queue_t *q, uint64_t *value) {
 
         if (head == atomic_load_explicit(&q->head, memory_order_acquire)) {
             if (head == tail) {
+#if MUTANT == 4 /* report empty without checking for a lagging tail */
+                hp_clear(rec, HP_HEAD);
+                hp_clear(rec, HP_NEXT);
+                return false;
+#endif
                 if (next == NULL) {
                     hp_clear(rec, HP_HEAD);
                     hp_clear(rec, HP_NEXT);
                     return false;
                 }
+#if MUTANT == 7 /* do not help a lagging tail; wait for the enqueuer to fix it */
+                backoff_pause(&attempt);
+#else
                 atomic_compare_exchange_strong_explicit(
                     &q->tail, &tail, next, memory_order_release, memory_order_relaxed);
                 backoff_reset(&attempt);
+#endif
                 continue;
             }
 
+#if MUTANT != 3
             *value = atomic_load_explicit(&next->value, memory_order_relaxed);
+#endif
 
             if (atomic_compare_exchange_weak_explicit(
                     &q->head, &head, next, memory_order_release, memory_order_relaxed)) {
                 hp_clear(rec, HP_HEAD);
                 hp_clear(rec, HP_NEXT);
+#if MUTANT == 3 /* read the value after giving up the hazard on its node */
+                *value = atomic_load_explicit(&next->value, memory_order_relaxed);
+#endif
                 hp_retire(q->hp, head);
                 return true;
             }
+#if MUTANT == 8
+            if (elim_take(value)) {
+                hp_clear(rec, HP_HEAD);
+                hp_clear(rec, HP_NEXT);
+                return true;
+            }
+#endif
             backoff_pause(&attempt);
         }
     }
