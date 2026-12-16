@@ -1,122 +1,96 @@
 # Lock-Free Concurrent Queue
 
-A C11 implementation of the **Michael-Scott lock-free FIFO queue** with hazard-pointer memory reclamation, plus a mutex-backed baseline, stress-test suite, and benchmark harness.
+A queue in C that many threads can use at once without locks, plus a checker that proves its runs were correct.
 
-## Build & Run
+**C11 · atomics · hazard pointers · pthreads**
+
+- **168M operations checked, 0 correctness violations**
+- **The checker matches exhaustive search** on 300,000 random test histories
+- **Caught an ordering bug in 60 of 60 runs** that checksum tests missed in all 60
+- **About 35% faster than a mutex queue at 2 threads**, slower at 8 or more
+
+![Throughput vs threads](results/throughput_vs_threads.png)
+
+## Run it
 
 ```bash
-make test          # correctness suite (mutex + lockfree)
-make tsan          # ThreadSanitizer build + tests (run in a normal terminal)
-make bench         # throughput/latency benchmarks → results/benchmark_results.csv
-make plot          # generate charts in results/
-make asan          # AddressSanitizer build + tests
-make clean
+make test           # stress tests, up to 8 producers and 8 consumers
+make checker-test   # checker vs exhaustive search
+make lincheck       # record real runs and check them
 ```
 
-Requirements: C11 compiler with `pthread` and `<stdatomic.h>`, Python 3 + matplotlib for plotting.
+More: `make mutants RUNS=20 && python3 bench/plot_mutants.py` (seeded bugs and their chart), `make bench && make plot` (benchmarks and charts).
 
-> **Note:** ThreadSanitizer requires running outside restricted/sandboxed environments. In this workspace's sandbox, even a minimal TSan binary segfaults at startup; run `make tsan` locally to verify.
+---
 
-## Algorithm
+## How it works
 
-### Lock-free queue: Michael-Scott MPMC
+![Queue structure with hazard pointers](results/diagram_queue.png)
 
-We use the [Michael-Scott queue](https://www.cs.rochester.edu/~scott/papers/1996_PODC_queues.pdf): a linked list with a dummy sentinel node, atomic `head` and `tail`, enqueue by CAS-appending to `tail->next`, dequeue by CAS-advancing `head`.
+- **Queue:** the Michael-Scott algorithm ([1996](https://www.cs.rochester.edu/~scott/papers/1996_PODC_queues.pdf)). A linked list whose `head` and `tail` move by compare-and-swap (CAS). A thread that finds `tail` lagging moves it forward, so no thread waits on another.
+- **Memory safety:** hazard pointers. A thread marks the node it is reading, and a node is freed only when no thread has it marked. This also prevents ABA (a freed address being reused and mistaken for the old node).
+- **Contention:** failed CAS loops back off exponentially (`src/backoff.h`).
 
-**Why Michael-Scott?** It is the standard textbook MPMC lock-free queue, well-studied, and fits the project scope without building a general reclamation library.
+<details>
+<summary>Why hazard pointers, and the memory ordering of each operation</summary>
 
-### ABA problem: hazard pointers
-
-We use **hazard pointers** (Michael's hazard pointer scheme) for both:
-
-1. **Safe memory reclamation** — dequeued nodes are retired and freed only after no thread holds a hazard on that address.
-2. **ABA prevention** — a retired node cannot be reallocated and mistaken for a live node while a thread still observes the old pointer.
-
-Alternatives considered:
-
-| Approach | Why not chosen |
+| Alternative | Why not used |
 |---|---|
-| Tagged/versioned pointers | Requires double-width CAS (not portable in C11 `stdatomic.h` on all targets) |
-| Epoch-based reclamation | Viable, but hazard pointers are simpler for a single-queue scope and give per-node protection with clear semantics |
+| Tagged pointers | Needs a double-width CAS, which C11 does not guarantee on every target |
+| Epoch-based reclamation | Workable, but hazard pointers give per-node protection with simpler rules |
 
-### Memory ordering
-
-| Operation | Ordering | Rationale |
+| Operation | Ordering | Why |
 |---|---|---|
-| Read `head` / `tail` / `next` | `memory_order_acquire` | Publish/consume chain: see prior writes to node fields before using the pointer |
-| CAS on `head` / `tail` / `next` success | `memory_order_release` | Publish structural change before other threads observe the new pointer |
-| CAS failure | `memory_order_relaxed` | No publication needed on failed attempt |
-| Write node `value` before enqueue | `memory_order_relaxed` | Node not yet reachable until `next` CAS succeeds |
-| Read node `value` after head CAS | `memory_order_relaxed` | Node is exclusively owned after successful dequeue CAS |
-| Hazard slot publish | `memory_order_release` | Ensure pointer visible before scanning retired list |
-| Hazard slot read during scan | `memory_order_acquire` | See published hazards before deciding to free |
-| `producers_done` (tests/bench) | release/acquire | Synchronizes producer completion with consumers |
+| Read `head` / `tail` / `next` | acquire | See the node's fields before using the pointer |
+| Successful CAS | release | Publish the change before others see the new pointer |
+| Failed CAS | relaxed | Nothing is published |
+| Write node `value` before enqueue | relaxed | Node is unreachable until the `next` CAS succeeds |
+| Read node `value` after the `head` CAS | relaxed | The dequeuer owns the node |
+| Publish a hazard slot | release | Visible before any thread scans for hazards |
+| Read hazard slots during a scan | acquire | See every hazard before deciding to free |
 
-### CAS backoff
+</details>
 
-Failed CAS loops use exponential backoff via `sched_yield()` (capped) in `src/backoff.h`, avoiding unbounded tight spin.
+## How it is checked
 
-## Correctness Tests
+| Test | What it catches | What it misses |
+|---|---|---|
+| Stress suite (`test/`) | Lost or duplicated values (count, sum, XOR) | Wrong order, false "empty" |
+| Linearizability checker (`verify/lincheck.c`) | Any run that no correct one-at-a-time queue could produce | Bugs a run never triggers |
 
-`test/stress_test.c` runs automatically via `make test`:
+**The checker in one line:** with unique values, a queue run is correct exactly when it has none of four patterns (a value from nowhere, a value twice, two values out of order, a false "empty"; Henzinger et al., 2013). Each is a question about time intervals, so the check is a sort and a sweep: O(n log n), 0.37 s for 4M operations.
 
-- **SPSC** — 100k items, sum verification
-- **Empty dequeue** — 8 threads hammer an empty queue (must not crash)
-- **MPMC stress** — unique encoded values per producer; consumers verify XOR checksum, sum, and total count (not just count)
-- Configurations: 1P/1C, 2P/2C, 4P/4C, 8P/8C, 4P/8C, 8P/4C with ≥250k ops per producer (≥1M total for 4+ producers)
+**Seeded bugs:** 8 deliberate bugs (`-DMUTANT=1..8`), 20 runs each under six test setups. "Poison" overwrites freed memory; "recycle" reuses freed addresses at once.
 
-## Benchmark Results
+![Seeded bugs caught by each test](results/seeded_bugs.png)
 
-Measured on 8-core macOS, 2M ops per run, 5 runs per config (mean ± stddev).
+Four bugs were never caught. Two only affect progress, not correctness, so no correctness checker can see them. The other two are real bugs these runs did not trigger; ruling them out needs a memory-model checker such as GenMC. Full write-up: [results/VERIFY.md](results/VERIFY.md).
 
-### Throughput (ops/sec, 1:1 producer:consumer ratio)
+## Benchmarks
 
-| Threads | Mutex | Lock-free |
-|---:|---:|---:|
-| 1 | 17.8M ± 0.7M | 17.4M ± 0.06M |
-| 2 | 14.2M ± 0.3M | **19.2M ± 0.7M** |
-| 4 | 13.6M ± 0.2M | **16.6M ± 0.08M** |
-| 8 | **11.4M ± 0.4M** | 10.0M ± 0.15M |
-| 16 | **11.1M ± 0.6M** | 7.6M ± 0.12M |
+Millions of operations per second, equal producers and consumers, 8-core Mac, 5 runs each:
 
-### Skewed ratio (4 producers : 1 consumer)
+| Threads | 1 | 2 | 4 | 8 | 16 |
+|---|---:|---:|---:|---:|---:|
+| Mutex | **17.8** | 14.2 | 13.6 | **11.4** | **11.1** |
+| Lock-free | 17.4 | **19.2** | **16.6** | 10.0 | 7.6 |
 
-| Implementation | Throughput | Latency |
-|---|---:|---:|
-| Mutex | **23.9M ± 0.3M ops/s** | 41.8 ± 0.6 ns/op |
-| Lock-free | 17.0M ± 1.6M ops/s | 59.5 ± 6.6 ns/op |
+Lock-free wins at 2–4 threads because threads don't queue on one lock. At 8+ threads, CAS retries on the shared pointers cost more than the lock does. 
+## Limitations
 
-Charts: `results/throughput_vs_threads.png`, `results/latency_vs_threads.png`.
-
-### Analysis
-
-**Crossover:** Lock-free wins at **2–4 threads** (~35% higher at 2 threads). Mutex pulls ahead at **8+ threads**.
-
-**Why:**
-
-- At low contention, both implementations are fast; lock-free avoids mutex syscall/cache-line bouncing, but pays CAS + hazard-pointer overhead — roughly a wash at 1 thread.
-- At moderate contention (2–4 threads), lock-free threads make progress independently without serializing on one mutex, so throughput rises while mutex throughput drops.
-- At high contention (8–16 threads), the lock-free queue suffers from **CAS retry storms** on shared `head`/`tail` and hazard-pointer scan/reclaim overhead. The mutex queue serializes access but has lower per-operation atomic overhead, so it scales better on this benchmark pattern.
-
-**Skewed 4:1:** Mutex wins decisively — a single consumer creates a dequeue bottleneck; lock-free CAS retries and hazard-pointer management add latency without enough parallelism to compensate.
-
-### Limitations
-
-- **Higher single-thread and high-contention overhead** due to CAS loops, hazard-pointer publishing, and retired-node scanning.
-- **Hazard-pointer retire path uses a mutex** — reclamation is not fully lock-free (common tradeoff; the hot enqueue/dequeue paths remain lock-free).
-- **No bounded queue** — unbounded linked list; memory grows with backlog.
+- Freeing retired nodes takes a mutex. Enqueue and dequeue themselves are lock-free.
+- Unbounded: memory grows with the backlog.
+- Slower than a mutex queue at high thread counts on this machine.
+- ThreadSanitizer and AddressSanitizer crashed at startup with Apple clang 15, so use-after-free was tested with the poison and recycle modes in `verify/` instead.
 
 ## Layout
 
 ```
-lockfree-queue/
-├── src/           queue implementations
-├── test/          stress_test.c
-├── bench/         benchmark.c, plot_results.py
-├── results/       CSV + charts (generated)
-└── Makefile
+src/       lock-free queue, mutex baseline, hazard pointers, backoff
+test/      stress tests
+verify/    linearizability checker, recorder, seeded-bug matrix
+bench/     benchmarks and plots
+results/   charts, CSVs, verification write-up
 ```
 
-## License
-
-MIT (or your choice — no license file included by default).
+MIT License.
