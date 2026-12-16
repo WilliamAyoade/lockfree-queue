@@ -41,12 +41,12 @@ def plot_throughput(rows, out_path):
             key=lambda r: r["producers"],
         )
         xs = [r["producers"] for r in subset]
-        ys = [r["throughput_mean"] for r in subset]
-        yerr = [r["throughput_stddev"] for r in subset]
-        ax.errorbar(xs, ys, yerr=yerr, marker="o", capsize=4, label=impl)
+        ys = [r["throughput_mean"] / 1e6 for r in subset]
+        yerr = [r["throughput_stddev"] / 1e6 for r in subset]
+        ax.errorbar(xs, ys, yerr=yerr, marker="o", capsize=4, label={"lockfree": "lock-free", "mutex": "mutex"}.get(impl, impl))
 
     ax.set_xlabel("Thread count (producers = consumers)")
-    ax.set_ylabel("Throughput (ops/sec)")
+    ax.set_ylabel("Throughput (million ops/sec)")
     ax.set_title("Queue throughput vs thread count (1:1 ratio)")
     ax.set_xticks(sorted({r["producers"] for r in balanced}))
     ax.legend()
@@ -69,7 +69,7 @@ def plot_latency(rows, out_path):
         xs = [r["producers"] for r in subset]
         ys = [r["latency_ns_mean"] for r in subset]
         yerr = [r["latency_ns_stddev"] for r in subset]
-        ax.errorbar(xs, ys, yerr=yerr, marker="o", capsize=4, label=impl)
+        ax.errorbar(xs, ys, yerr=yerr, marker="o", capsize=4, label={"lockfree": "lock-free", "mutex": "mutex"}.get(impl, impl))
 
     ax.set_xlabel("Thread count (producers = consumers)")
     ax.set_ylabel("Average latency (ns/op)")
