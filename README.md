@@ -1,13 +1,13 @@
 # Lock-Free Concurrent Queue
 
-A queue in C that many threads can use at once without locks, plus a checker that proves its runs were correct.
+A C queue that many threads use concurrently without locks, and a checker that tests each recorded run for correctness.
 
 **C11 · atomics · hazard pointers · pthreads**
 
-- **168M operations checked, 0 correctness violations**
-- **The checker matches exhaustive search** on 300,000 random test histories
-- **Caught an ordering bug in 60 of 60 runs** that checksum tests missed in all 60
-- **About 35% faster than a mutex queue at 2 threads**, slower at 8 or more
+- **168M operations checked, 0 correctness errors**
+- **Checker agrees with brute-force search** on 300,000 random test cases
+- **Ordering bug caught in 60 of 60 runs;** checksum tests caught it in 0
+- **35% faster than a lock-based queue at 2 threads,** slower at 8+
 
 ![Throughput vs threads](results/throughput_vs_threads.png)
 
@@ -15,11 +15,11 @@ A queue in C that many threads can use at once without locks, plus a checker tha
 
 ```bash
 make test           # stress tests, up to 8 producers and 8 consumers
-make checker-test   # checker vs exhaustive search
-make lincheck       # record real runs and check them
+make checker-test   # checker vs brute-force search
+make lincheck       # record runs and check them
 ```
 
-More: `make mutants RUNS=20 && python3 bench/plot_mutants.py` (seeded bugs and their chart), `make bench && make plot` (benchmarks and charts).
+Also: `make mutants RUNS=20 && python3 bench/plot_mutants.py` (seeded bugs, chart); `make bench && make plot` (benchmarks, charts).
 
 ---
 
@@ -27,61 +27,62 @@ More: `make mutants RUNS=20 && python3 bench/plot_mutants.py` (seeded bugs and t
 
 ![Queue structure with hazard pointers](results/diagram_queue.png)
 
-- **Queue:** the Michael-Scott algorithm ([1996](https://www.cs.rochester.edu/~scott/papers/1996_PODC_queues.pdf)). A linked list whose `head` and `tail` move by compare-and-swap (CAS). A thread that finds `tail` lagging moves it forward, so no thread waits on another.
-- **Memory safety:** hazard pointers. A thread marks the node it is reading, and a node is freed only when no thread has it marked. This also prevents ABA (a freed address being reused and mistaken for the old node).
-- **Contention:** failed CAS loops back off exponentially (`src/backoff.h`).
+- **Queue:** Michael-Scott algorithm ([1996](https://www.cs.rochester.edu/~scott/papers/1996_PODC_queues.pdf)). A linked list; `head` and `tail` advance by compare-and-swap (CAS). A thread that finds `tail` behind advances it, so no thread waits on another.
+- **Memory safety:** hazard pointers. A thread marks the node it reads; a node is freed only when no thread marks it. This also prevents ABA (a freed address reused and mistaken for the old node).
+- **Contention:** failed CAS attempts back off exponentially (`src/backoff.h`).
 
 <details>
-<summary>Why hazard pointers, and the memory ordering of each operation</summary>
+<summary>Why hazard pointers; memory ordering per operation</summary>
 
-| Alternative | Why not used |
+| Alternative | Reason not used |
 |---|---|
-| Tagged pointers | Needs a double-width CAS, which C11 does not guarantee on every target |
-| Epoch-based reclamation | Workable, but hazard pointers give per-node protection with simpler rules |
+| Tagged pointers | Needs double-width CAS, which C11 does not guarantee on all targets |
+| Epoch-based reclamation | Hazard pointers give per-node protection with simpler rules |
 
-| Operation | Ordering | Why |
+| Operation | Ordering | Reason |
 |---|---|---|
-| Read `head` / `tail` / `next` | acquire | See the node's fields before using the pointer |
-| Successful CAS | release | Publish the change before others see the new pointer |
+| Read `head` / `tail` / `next` | acquire | Node fields are visible before the pointer is used |
+| Successful CAS | release | Change is visible before the new pointer |
 | Failed CAS | relaxed | Nothing is published |
 | Write node `value` before enqueue | relaxed | Node is unreachable until the `next` CAS succeeds |
 | Read node `value` after the `head` CAS | relaxed | The dequeuer owns the node |
-| Publish a hazard slot | release | Visible before any thread scans for hazards |
-| Read hazard slots during a scan | acquire | See every hazard before deciding to free |
+| Publish a hazard slot | release | Visible before any hazard scan |
+| Read hazard slots during a scan | acquire | All hazards are visible before a free |
 
 </details>
 
 ## How it is checked
 
-| Test | What it catches | What it misses |
+| Test | Detects | Misses |
 |---|---|---|
 | Stress suite (`test/`) | Lost or duplicated values (count, sum, XOR) | Wrong order, false "empty" |
-| Linearizability checker (`verify/lincheck.c`) | Any run that no correct one-at-a-time queue could produce | Bugs a run never triggers |
+| Linearizability checker (`verify/lincheck.c`) | Any run no sequential queue could produce | Bugs a run does not trigger |
 
-**The checker in one line:** with unique values, a queue run is correct exactly when it has none of four patterns (a value from nowhere, a value twice, two values out of order, a false "empty"; Henzinger et al., 2013). Each is a question about time intervals, so the check is a sort and a sweep: O(n log n), 0.37 s for 4M operations.
+**Checker:** with unique values, a queue run is correct if and only if it contains none of four patterns: a value from nowhere, a value returned twice, two values out of order, a false "empty" (Henzinger et al., 2013). Each pattern is a condition on time intervals, so the check is a sort and a sweep: O(n log n), 0.37 s for 4M operations.
 
-**Seeded bugs:** 8 deliberate bugs (`-DMUTANT=1..8`), 20 runs each under six test setups. "Poison" overwrites freed memory; "recycle" reuses freed addresses at once.
+**Seeded bugs:** 8 bugs (`-DMUTANT=1..8`), 20 runs each under six setups. "Poison" overwrites freed memory; "recycle" reuses freed addresses immediately.
 
 ![Seeded bugs caught by each test](results/seeded_bugs.png)
 
-Four bugs were never caught. Two only affect progress, not correctness, so no correctness checker can see them. The other two are real bugs these runs did not trigger; ruling them out needs a memory-model checker such as GenMC. Full write-up: [results/VERIFY.md](results/VERIFY.md).
+Four bugs were not caught. Two cause only stalls, which no correctness checker detects. Two are correctness bugs these runs did not trigger; excluding them requires a memory-model checker such as GenMC. Details: [results/VERIFY.md](results/VERIFY.md).
 
 ## Benchmarks
 
-Millions of operations per second, equal producers and consumers, 8-core Mac, 5 runs each:
+Million operations per second; equal producers and consumers; 8-core Mac; 5 runs each:
 
 | Threads | 1 | 2 | 4 | 8 | 16 |
 |---|---:|---:|---:|---:|---:|
 | Mutex | **17.8** | 14.2 | 13.6 | **11.4** | **11.1** |
 | Lock-free | 17.4 | **19.2** | **16.6** | 10.0 | 7.6 |
 
-Lock-free wins at 2–4 threads because threads don't queue on one lock. At 8+ threads, CAS retries on the shared pointers cost more than the lock does. 
+At 2–4 threads lock-free is faster because threads do not wait on one lock. At 8+ threads, CAS retries on the shared pointers cost more than the lock.
+
 ## Limitations
 
-- Freeing retired nodes takes a mutex. Enqueue and dequeue themselves are lock-free.
+- Freeing retired nodes takes a mutex; enqueue and dequeue are lock-free.
 - Unbounded: memory grows with the backlog.
-- Slower than a mutex queue at high thread counts on this machine.
-- ThreadSanitizer and AddressSanitizer crashed at startup with Apple clang 15, so use-after-free was tested with the poison and recycle modes in `verify/` instead.
+- Slower than the mutex queue at 8+ threads on this machine.
+- ThreadSanitizer and AddressSanitizer crash at startup with Apple clang 15; use-after-free was tested with the poison and recycle modes in `verify/`.
 
 ## Layout
 
