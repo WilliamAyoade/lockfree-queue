@@ -1,2 +1,5 @@
 build/
 results/.matplotlib/
+*.o
+*.dSYM/
+.DS_Store
